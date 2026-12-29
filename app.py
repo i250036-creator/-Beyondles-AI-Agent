@@ -1,4 +1,7 @@
-import os
+import ast
+import operator
+import re
+from uuid import uuid4
 import streamlit as st
 from langchain_qdrant import QdrantVectorStore
 from langchain_huggingface import HuggingFaceEmbeddings
@@ -43,8 +46,35 @@ documents = [
     """, metadata={"source": "support"})
 ]
 
+def calculate(expression: str):
+    """Evaluate short arithmetic expressions with numeric values only."""
+    if len(expression) > 128 or not re.fullmatch(r"[0-9.+*/() \-]+", expression):
+        raise ValueError("Invalid expression")
+    tree = ast.parse(expression.strip(), mode="eval")
+    if sum(1 for _ in ast.walk(tree)) > 64:
+        raise ValueError("Expression too long")
+    binary = {ast.Add: operator.add, ast.Sub: operator.sub,
+              ast.Mult: operator.mul, ast.Div: operator.truediv}
+    unary = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    def number(node):
+        if isinstance(node, ast.Constant) and type(node.value) in (int, float):
+            result = node.value
+        elif isinstance(node, ast.UnaryOp) and type(node.op) in unary:
+            result = unary[type(node.op)](number(node.operand))
+        elif isinstance(node, ast.BinOp) and type(node.op) in binary:
+            result = binary[type(node.op)](number(node.left), number(node.right))
+        else:
+            raise ValueError("Unsupported expression")
+        if not abs(result) <= 10**15:
+            raise ValueError("Number outside supported range")
+        return result
+
+    return number(tree.body)
+
+
 @st.cache_resource
-def setup_agent():
+def setup_retriever():
     # Embeddings
     embeddings = HuggingFaceEmbeddings(
         model_name="sentence-transformers/all-MiniLM-L6-v2"
@@ -66,7 +96,11 @@ def setup_agent():
         embedding=embeddings
     )
     vectorstore.add_documents(chunks)
-    retriever = vectorstore.as_retriever(search_kwargs={"k": 2})
+    return vectorstore.as_retriever(search_kwargs={"k": 2})
+
+
+def setup_agent():
+    retriever = setup_retriever()
 
     # LLM — OpenRouter
     llm = ChatOpenAI(
@@ -89,10 +123,10 @@ def setup_agent():
 
     @tool
     def calculator(expression: str) -> str:
-        """Calculate math. Example: 1500 * 2"""
+        """Use +, -, * or / with numbers and parentheses. Example: 1500 * 2"""
         try:
-            return f"Result: {eval(expression)}"
-        except:
+            return f"Result: {calculate(expression)}"
+        except (ArithmeticError, SyntaxError, ValueError):
             return "Invalid expression"
 
     @tool
@@ -122,12 +156,12 @@ st.divider()
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
-if "session_id" not in st.session_state:
-    st.session_state.session_id = "session_001"
+if "chat_agent" not in st.session_state:
+    with st.spinner("Loading AI Agent..."):
+        st.session_state.session_id = uuid4().hex
+        st.session_state.chat_agent = setup_agent()
 
-# Load agent
-with st.spinner("Loading AI Agent..."):
-    agent = setup_agent()
+agent = st.session_state.chat_agent
 
 # Chat history
 for msg in st.session_state.messages:
@@ -154,5 +188,5 @@ if prompt := st.chat_input("Ask me anything about Beyondles..."):
                     "role": "assistant",
                     "content": response
                 })
-            except Exception as e:
-                st.error(f"Error: {str(e)}")
+            except Exception:
+                st.error("The assistant could not complete this request. Please try again.")
